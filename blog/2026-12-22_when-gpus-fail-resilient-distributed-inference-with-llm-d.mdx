@@ -1,0 +1,165 @@
+---
+title: "When GPUs Fail: Resilient Distributed Inference with llm-d"
+description: "How losing a decode group affects latency and throughput, how the llm-d Resiliency Operator recovers from different faults, and how much serving capacity it could preserve."
+slug: when-gpus-fail-resilient-distributed-inference-with-llm-d
+date: 2026-12-22T09:00
+draft: true
+
+authors:
+  - itayetelis
+
+tags: [blog, inference, disaggregation, vllm, benchmarking]
+---
+
+# When GPUs Fail: Resilient Distributed Inference with llm-d
+
+## TL;DR
+
+- Observed failure frequency across our serving deployment.
+- Measured impact of losing a decode group.
+- Percentage of historical incidents potentially recoverable with the llm-d Resiliency Operator (IRO).
+- Experimentally measured improvement in service recovery time.
+- Estimated serving capacity and economic value preserved.
+
+<!-- truncate -->
+
+## 1. Failures are inevitable at scale
+
+*Inspired by [Inferact](https://inferact.ai/news/7-trillion-tokens-a-day) and
+[AWS](https://aws.amazon.com/blogs/machine-learning/reduce-ml-training-costs-with-amazon-sagemaker-hyperpod/).*
+
+- Our inference serving environment.
+- Scale and workload characteristics.
+- Observed failure frequency.
+- Distribution of failure types.
+- Cumulative downtime and unavailable capacity.
+
+**Figure 1** — Failure frequency and impact across the observation period.
+
+## 2. What happens when a decode group fails?
+
+*Inspired by [NVIDIA Dynamo](https://developer.nvidia.com/blog/?p=121821).*
+
+Follow a real production incident.
+
+- What failed.
+- How the existing infrastructure responded.
+- How traffic redistributed.
+- How performance deteriorated.
+- How long recovery took.
+
+**Figure 2** — Production incident timeline with decode availability, throughput, time per output token
+(TPOT) and time to first token (TTFT).
+
+This should be one of the central figures in the article.
+
+## 3. Why restart an entire group?
+
+*Inspired by [SGLang](https://www.lmsys.org/blog/2026-03-25-eep-partial-failure-tolerance/)
+and [vLLM](https://vllm.ai/blog/2026-05-14-elastic-expert-parallelism).*
+
+- Wide expert parallelism and failure domains.
+- Why conventional recovery is expensive.
+- Expert redundancy.
+- Dynamic membership changes.
+- The opportunity to continue serving at reduced capacity.
+
+**Figure 3** — Conventional recovery compared with graceful degradation.
+
+## 4. Introducing the llm-d Resiliency Operator
+
+- Design principles.
+- Integration with llm-d and Kubernetes.
+- Responsibilities of IRO, vLLM and LeaderWorkerSet.
+- Failure detection and recovery coordination.
+- Service restoration and capacity restoration.
+
+**Figure 4** — IRO architecture.
+
+## 5. Recovering from different types of failures
+
+Our main technical contribution.
+
+### 5.1 A single worker fails
+
+Detect, shrink, verify, resume and restore.
+
+### 5.2 Multiple workers fail
+
+How expert redundancy affects recoverability.
+
+### 5.3 A transient fault occurs
+
+How we avoid unnecessarily removing healthy members.
+
+### 5.4 A worker cannot be replaced
+
+Continuing to serve with reduced capacity.
+
+### 5.5 In-place recovery is impossible
+
+Fallback to group reconstruction.
+
+### 5.6 Recovery itself encounters a failure
+
+Handling incomplete operations, unavailable members and controller restarts.
+
+**Figure 5** — Interactive recovery walkthrough with selectable failure scenarios.
+
+Keep each scenario concise and link to the
+[detailed failure documentation](https://github.com/llm-d-incubation/llm-d-resiliency/blob/main/docs/failures/index.md)
+for readers interested in the complete decision process.
+
+## 6. How much does IRO improve recovery?
+
+*Inspired by [NVIDIA](https://developer.nvidia.com/blog/?p=121821) and
+[SGLang](https://www.lmsys.org/blog/2026-03-25-eep-partial-failure-tolerance/).*
+
+### 6.1 Experimental setup
+
+### 6.2 Recovery time compared with full restart
+
+### 6.3 Inference performance during failure
+
+### 6.4 Performance with fewer surviving members
+
+### 6.5 Overhead of enabling resiliency
+
+**Figure 6** — Baseline versus IRO under identical failures.
+
+**Figure 7** — Retained throughput as the number of failed members increases.
+
+## 7. What would IRO have saved us?
+
+*Inspired by [AWS](https://aws.amazon.com/blogs/machine-learning/reduce-ml-training-costs-with-amazon-sagemaker-hyperpod/)
+and the [production incident study](https://arxiv.org/abs/2511.07424).*
+
+### 7.1 Revisiting historical failures
+
+How many incidents were eligible for each recovery strategy?
+
+### 7.2 Estimating the impact on production inference
+
+Revisit the original production incident from Section 2 and overlay the estimated IRO behavior.
+
+### 7.3 Estimating economic impact
+
+- Equivalent GPU-hours recovered.
+- Useful tokens preserved.
+- Avoided SLO violations.
+- Estimated financial value.
+- Cost of additional redundancy.
+- Net benefit.
+
+**Figure 8** — Observed production performance versus modeled IRO recovery.
+
+**Figure 9** — Cumulative recoverable capacity and economic value.
+
+## 8. Lessons learned and what's next
+
+- Limitations of conventional health checks.
+- Importance of verifying actual inference.
+- Recovery boundaries.
+- Current implementation maturity.
+- Future integration and development.
+- Community participation.
