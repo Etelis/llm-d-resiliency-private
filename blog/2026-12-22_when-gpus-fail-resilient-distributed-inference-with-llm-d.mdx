@@ -114,29 +114,35 @@ Rank 0 dispatches the token to rank 3 and needs the result back to finish the la
 hosting rank 3 fails, routing new requests to the other three Pods still leaves those requests
 dependent on the missing expert.
 
-With `RecreateGroupOnPodRestart`, LeaderWorkerSet recreates all four Pods. This restores the
-original expert placement, but the 24 GPUs on the other three nodes also have to reload weights
-and reinitialize communication before the group can serve again.
+Why not just run two decode groups? Suppose each group has 32 GPUs and one group loses an
+eight-GPU node. The router can send new requests to the other group, which now has to handle
+the full load. With `RecreateGroupOnPodRestart`, LeaderWorkerSet recreates all four Pods in
+the affected group. Until it restarts, only 32 of the original 64 GPUs are serving, even though
+56 are still available.
 
-Now suppose we place a second copy of that expert on rank 1. If rank 3 fails, the engine can
-send subsequent tokens to rank 1, provided it can reconfigure the communication groups to exclude
-the failed ranks. To recover the whole group this way, **every expert lost with rank 3 needs a
-surviving copy**. Placing both copies on the same node leaves them vulnerable to the same failure.
+To bring the 24 surviving GPUs back into service, vLLM needs enough expert slots on those GPUs
+to hold every logical expert. If a copy of an expert survives, vLLM can route tokens to it.
+If the failed node held the only copy, vLLM must [reload the missing weights](https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/sentinel/eplb_redistribute.py)
+from the checkpoint on disk into a spare slot. Without enough slots, the group cannot shrink
+in place.
 
-**Figure 6 — Where does the token go when a worker fails?**
+**Figure 6 — How a second decode group and in-place recovery work together**
 
-*Diagram placeholder.* Show four DP ranks, each backed by eight GPUs. Trace one token from rank 0
-to expert E on rank 3 and back. In a second panel, remove rank 3 and show a new token reaching
-the replica of E on rank 1. Label the change from DP4/TP8/EP32 to DP3/TP8/EP24.
+*Diagram placeholder.* Keep group B serving throughout. Show group A losing one node, then
+rebuilding its communication groups and expert mapping. Trace one expert to a surviving copy
+and another from disk to a spare slot. Label the fleet at 64 GPUs before failure, 32 during
+recovery, 56 after shrink and 64 after replacement. These counts describe GPUs available for serving,
+and leave throughput to the benchmark.
 
 [SGLang's Elastic EP experiments](https://www.lmsys.org/blog/2026-03-25-eep-partial-failure-tolerance/)
 illustrate how redundant experts can preserve service after rank failures.
 [Elastic EP in vLLM](https://vllm.ai/blog/2026-05-14-elastic-expert-parallelism) describes how the
 engine changes group membership and updates expert placement at runtime.
 
-With both capabilities, the surviving 24 GPUs could resume serving at **DP3/TP8/EP24** while a
-replacement Pod starts. The llm-d Resiliency Operator (IRO) is designed to coordinate that recovery with
-Kubernetes, verify that the smaller group can generate tokens and bring the replacement back into the group.
+The second group covers the pause while vLLM reconfigures. Once the affected group can
+generate tokens at **DP3/TP8/EP24**, both groups can take requests again, even if a replacement
+node is still unavailable. The llm-d Resiliency Operator (IRO) is designed to coordinate that
+reconfiguration, verify that serving has resumed and restore the group to **DP4/TP8/EP32**.
 
 ## 4. Introducing the llm-d Resiliency Operator
 
@@ -184,22 +190,48 @@ for readers interested in the complete decision process.
 
 ## 6. How much does IRO improve recovery?
 
-*Inspired by [NVIDIA](https://developer.nvidia.com/blog/?p=121821) and
-[SGLang](https://www.lmsys.org/blog/2026-03-25-eep-partial-failure-tolerance/).*
+Our primary experiment asks how much capacity we can recover **while a failed node remains
+unavailable**. A process crash leaves the GPUs available for restart, so we'll report those
+results separately.
 
 ### 6.1 Experimental setup
 
+**Node loss (primary).** Run two DP4/TP8/EP32 decode groups under steady load. Take one
+eight-GPU node out of service in group A and keep it unavailable. Compare a full group restart
+with IRO under the same request trace, expert placement and replacement schedule. Record when
+spare hardware becomes available. Label any simulated node loss explicitly.
+
+**Process crash (separate control).** Terminate an engine process while keeping the node and GPUs
+available. Compare recovery with a cold restart. [NVIDIA Dynamo's shadow engine recovery](https://developer.nvidia.com/blog/restore-llm-inference-capacity-in-seconds-with-shadow-engine-recovery-in-nvidia-dynamo/)
+keeps a standby on the same GPUs and reuses resident weights. That path depends on those GPUs
+remaining available. Include Dynamo timings only if measured under matching conditions.
+
 ### 6.2 Recovery time compared with full restart
+
+Measure time from fault injection to the first valid generation on group A and to full capacity.
+Separate failure detection, expert reload and reconfiguration time from the wait for replacement hardware.
+
+**Figure 9 — When does the affected group serve again?**
+
+*Chart placeholder.* Lead with node loss. Align full restart and IRO on the same clock. Mark
+replacement availability and show the process-crash control in a separate panel.
 
 ### 6.3 Inference performance during failure
 
+Plot fleet output tokens/s, TTFT, TPOT and errors alongside group B's queue depth.
+Show when group A starts taking traffic again and when the backlog clears.
+
 ### 6.4 Performance with fewer surviving members
+
+**Figure 10 — How much throughput do the surviving GPUs retain?**
+
+*Chart placeholder.* Compare group A at DP3/TP8/EP24 with its healthy DP4/TP8/EP32 baseline.
+Report measured throughput and TPOT. Separate runs that reload weights from runs with surviving copies.
 
 ### 6.5 Overhead of enabling resiliency
 
-**Figure 9** — *Placeholder.* How quickly does serving resume? Compare full restart and IRO under identical load and faults.
-
-**Figure 10** — *Placeholder.* Retained throughput and TPOT as the number of surviving members falls.
+Measure the GPU memory used by redundant expert slots and the effect on KV cache capacity,
+throughput and latency during healthy operation.
 
 ## 7. What would IRO have saved us?
 
@@ -208,7 +240,8 @@ and the [production incident study](https://arxiv.org/abs/2511.07424).*
 
 ### 7.1 Revisiting historical failures
 
-How many incidents were eligible for each recovery strategy?
+Classify process crashes, GPU loss and node loss separately. Match each incident to a tested
+recovery path and leave unsupported cases out of the savings estimate.
 
 ### 7.2 Estimating the impact on production inference
 
