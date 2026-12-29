@@ -1,6 +1,6 @@
 ---
 title: "When GPUs Fail: Resilient Distributed Inference with llm-d"
-description: "How losing a decode group affects latency and throughput, how the llm-d Resiliency Operator recovers from different faults, and how much serving capacity it could preserve."
+description: "How losing a serving group affects latency and throughput, how llm-d Resiliency recovers from different faults, and how much serving capacity it could preserve."
 slug: when-gpus-fail-resilient-distributed-inference-with-llm-d
 date: 2026-12-22T09:00
 draft: true
@@ -8,7 +8,7 @@ draft: true
 authors:
   - itayetelis
 
-tags: [blog, inference, disaggregation, vllm, benchmarking]
+tags: [blog, inference, disaggregation, benchmarking]
 ---
 # When GPUs Fail: Resilient Distributed Inference with llm-d
 
@@ -17,33 +17,37 @@ tags: [blog, inference, disaggregation, vllm, benchmarking]
 *Fill in after the production analysis and fault-injection runs.*
 
 - [N incidents] across [GPU-hours] of GLM-5.3 serving.
-- [Change in p99 TPOT, p99 TTFT and output tokens/s] during a decode group outage.
-- [Eligible incidents / incidents reviewed] by IRO recovery path.
-- [Time to first successful generation] with IRO versus a group restart.
+- [Change in p99 time to first token (TTFT), p99 time per output token (TPOT) and throughput] by affected role.
+- [Eligible incidents / incidents reviewed] that llm-d Resiliency could address.
+- [Time to resume serving and time to restore full capacity] with llm-d Resiliency versus a group restart.
 - [GPU-hours preserved] and [net equivalent compute value] under the stated assumptions.
 
 <!-- truncate -->
 
 ## 1. Failures are inevitable at scale
 
-As inference deployments grow, failures become more frequent. Each additional GPU, node and network connection introduces another potential point of failure. Hardware errors, communication timeouts and inference engine crashes that occur infrequently on a single node can become recurring events across a large deployment.
+As inference deployments grow, failures become more frequent. Each additional GPU, node and network connection introduces another potential point of failure. Hardware errors, communication timeouts and inference engine crashes that occur infrequently can become recurring events across a large deployment.
 
-The way we distribute inference also determines how much capacity we lose when something goes wrong. With wide expert parallelism, dozens of GPUs work together to serve a single mixture-of-experts model instance. If one worker fails and holds the only copy of an expert, the remaining workers can no longer process tokens routed to that expert. The entire decode group can stop serving even while the other GPUs are healthy.
+The way we distribute inference also determines how much capacity we lose when something goes wrong. With wide expert parallelism (EP), dozens of GPUs work together to serve a single mixture-of-experts (MoE) model instance. If one worker fails and holds the only copy of an expert, the remaining workers can no longer process tokens routed to that expert. A single worker failure can therefore interrupt the entire serving group.
 
 ### GLM-5.3 in production
 
-Today in production we serve [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) in FP8 with llm-d and vLLM.
-Each LeaderWorkerSet group spans four nodes with eight H100s per node.
+We serve [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) in FP8 with llm-d in production.
+We use separate serving groups for prefill and decode. In both roles, each LeaderWorkerSet group
+spans four nodes with eight H100s per node. Both roles use EP and data parallelism (DP),
+with one DP rank per node. The degree of tensor parallelism (TP) differs by role.
 
-- **Decode:** DP4/TP8, one DP rank per node, expert parallelism enabled.
-- **Prefill:** DP4/TP1, PCP8/DCP8, expert parallelism enabled.
-- **KV transfer:** NIXL over RoCE.
+- **Decode:** DP4/TP8.
+- **Prefill:** DP4/TP1, with prefill context parallelism (PCP) and decode context parallelism (DCP)
+  both set to eight (PCP8/DCP8).
+- **KVCache transfer:** NVIDIA Inference Xfer Library (NIXL) on a
+  network using RDMA over Converged Ethernet (RoCE).
 - **Restart policy:** `RecreateGroupOnPodRestart`. A single Pod restart can take all 32 GPUs in the group offline.
 
 **Figure 1 — GLM-5.3 serving topology**
 
 *Diagram placeholder.* Draw [P] prefill and [D] decode groups for a dated configuration.
-Expand one decode group into four DP ranks, each spanning eight GPUs. Label the NIXL path.
+Expand one group of each role to show how the same 32 GPUs are partitioned. Label the NIXL path.
 
 Over the 90 days from [start date] to [end date] UTC, the H100 deployment served [request count]
 requests, processing [input tokens] input tokens and generating [output tokens] output tokens.
@@ -60,125 +64,163 @@ we count related alerts and restarts as one incident and exclude planned drains.
 [N] incidents over 90 days, or [rate] per 1,000 GPU-hours, with a median recovery time of [median]
 and a p95 of [p95].
 
-Each minute a decode group spends offline costs 32 GPU-minutes of serving capacity. To see which
+For either role, one minute of group downtime costs 32 GPU-minutes of serving capacity. To see which
 failures account for the most downtime, we sum that loss across affected groups, counting overlapping
 outages on the same group only once. Figure 3 shows how the [unavailable GPU-hours] GPU-hours of
 lost capacity break down by cause, including incidents where the cause remains unknown.
 
 **Figure 3 — Incident frequency and capacity loss by cause**
 
-*Chart placeholder.* Pair incident counts and unavailable GPU-hours by cause. Exclude planned
+*Chart placeholder.* Pair incident counts and unavailable GPU-hours by cause and role. Exclude planned
 drains. Count overlapping downtime once per affected group using its GPU allocation at the time.
 
-## 2. What happens when a decode group fails?
+## 2. What happens when a serving group fails?
 
-### From the first fault to the first successful generation
-
-**Text to add.** Select an incident with matching logs and serving metrics. Give [active groups],
-[offered load] and [affected ranks]. Include short, sanitized log excerpts for the first fault,
-the restart and the return to service. Identify which events the logs confirm.
-
-### How did the remaining groups absorb the load?
-
-**Text to add.** Compare equal windows before, during and after the interruption. Report changes in
-per-group concurrency, fleet output tokens/s, p50 and p99 TTFT and TPOT, and failed requests.
-Check whether the backlog persisted after the affected group resumed serving.
-
-**Figure 4 — Decode availability, load and request latency on one timeline**
-
-*Chart placeholder.* Align serving groups, incoming requests/s, running and queued requests,
-output tokens/s, TTFT, TPOT and errors. Mark the fault, traffic withdrawal, first valid generation
-and return to baseline. Show the surviving groups separately from fleet totals.
-
-### How much capacity did the restart take offline?
-
-**Text to add.** Compare [GPUs implicated by fault evidence] with [GPUs unavailable during recovery].
-For a full group outage lasting [t minutes], calculate `32 × t / 60` unavailable GPU-hours.
-Use the same interval in Section 7 to estimate the recoverable share.
-
-**Figure 5 — Fault scope versus restart scope**
-
-*Diagram placeholder.* Highlight the affected ranks within the four-node group and shade the
-restart interval for each node. Leave hardware health unclassified where evidence is missing.
-
-## 3. Why restart an entire group?
-
-Wide expert parallelism (EP) lets us batch tokens from multiple data parallel ranks at each expert.
-In our GLM-5.3 decode configuration, **DP4/TP8/EP32**, each of the four data parallel ranks runs
+Wide EP lets us batch tokens from multiple DP ranks at each expert.
+Take the **DP4/TP8/EP32** decode layout as an example. Each DP rank runs
 attention on its own batch across eight GPUs. At each MoE layer, an expert can receive tokens
 from all four batches. Larger batches per expert can improve GPU utilization and throughput.
 
 The same layout makes all four ranks depend on one another. Consider a request that llm-d routes
 to DP rank 0. At an MoE layer, the model selects an expert on DP rank 3 for one of its tokens.
-Rank 0 dispatches the token to rank 3 and needs the result back to finish the layer. If the Pod
-hosting rank 3 fails, routing new requests to the other three Pods still leaves those requests
-dependent on the missing expert.
+Rank 0 dispatches the token to rank 3 and needs the result back to finish the layer. If rank 3
+stops responding, the exchange can stall. Routing new requests to the other three ranks
+doesn't change the ranks participating in the collective.
 
-Why not just run two decode groups? Suppose each group has 32 GPUs and one group loses an
-eight-GPU node. The router can send new requests to the other group, which now has to handle
-the full load. With `RecreateGroupOnPodRestart`, LeaderWorkerSet recreates all four Pods in
-the affected group. Until it restarts, only 32 of the original 64 GPUs are serving, even though
-56 are still available.
+If the affected Pod restarts, `RecreateGroupOnPodRestart` tells LeaderWorkerSet to recreate
+all four Pods. The other three workers must reload model weights and reinitialize communication
+before the group can serve again.
 
-To bring the 24 surviving GPUs back into service, vLLM needs enough expert slots on those GPUs
-to hold every logical expert. If a copy of an expert survives, vLLM can route tokens to it.
-If the failed node held the only copy, vLLM must [reload the missing weights](https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/sentinel/eplb_redistribute.py)
-from the checkpoint on disk into a spare slot. Without enough slots, the group cannot shrink
-in place.
+Losing prefill capacity can increase TTFT. Losing decode capacity can slow or interrupt active streams.
 
-**Figure 6 — How a second decode group and in-place recovery work together**
+**Text to add.** Select one incident per role with matching logs and metrics. For each, report
+[active groups], [offered load] and [affected ranks]. Include sanitized log excerpts for the
+first fault and the return to service. Compare request outcomes before, during and after the fault.
 
-*Diagram placeholder.* Keep group B serving throughout. Show group A losing one node, then
-rebuilding its communication groups and expert mapping. Trace one expert to a surviving copy
-and another from disk to a spare slot. Label the fleet at 64 GPUs before failure, 32 during
-recovery, 56 after shrink and 64 after replacement. These counts describe GPUs available for serving,
-and leave throughput to the benchmark.
+**Figure 4 — Where does the backlog form when a serving group fails?**
 
-[SGLang's Elastic EP experiments](https://www.lmsys.org/blog/2026-03-25-eep-partial-failure-tolerance/)
-illustrate how redundant experts can preserve service after rank failures.
-[Elastic EP in vLLM](https://vllm.ai/blog/2026-05-14-elastic-expert-parallelism) describes how the
-engine changes group membership and updates expert placement at runtime.
+*Chart placeholder.* Use matching timelines for the two incidents. Align group availability,
+arrival rate, queue depth by role and errors. For prefill, show input tokens/s and TTFT.
+For decode, show output tokens/s, TPOT and interrupted streams.
+Report p50 and p99 latency. Mark the first successful KV handoff or resumed generation on the
+affected group, then show when queues return to baseline.
 
-The second group covers the pause while vLLM reconfigures. Once the affected group can
-generate tokens at **DP3/TP8/EP24**, both groups can take requests again, even if a replacement
-node is still unavailable. The llm-d Resiliency Operator (IRO) is designed to coordinate that
-reconfiguration, verify that serving has resumed and restore the group to **DP4/TP8/EP32**.
+**Text to add.** Compare [GPUs implicated by fault evidence] with [GPUs unavailable during recovery].
+For a full group outage lasting [t minutes], calculate `32 × t / 60` unavailable GPU-hours.
+Use the same interval in Section 6 to estimate the recoverable share.
 
-## 4. Introducing the llm-d Resiliency Operator
+**Figure 5 — Fault scope versus restart scope**
 
-- Design principles.
-- Integration with llm-d and Kubernetes.
-- Responsibilities of IRO, vLLM and LeaderWorkerSet.
-- Failure detection and recovery coordination.
-- Service restoration and capacity restoration.
+*Diagram placeholder.* Highlight the affected ranks and shade the restart interval for each worker.
+Distinguish confirmed faults from workers taken offline by the restart policy.
 
-**Figure 7** — *Placeholder.* How IRO coordinates vLLM membership changes with LeaderWorkerSet Pod replacement.
+Suppose two groups serve the same role and a fault takes one DP rank out of service.
+The router can send new requests to the other group. During a full restart, only 32 of
+the original 64 GPUs serve traffic, even if the other three ranks could still contribute.
 
-## 5. Recovering from different types of failures
+**Can the affected group resume serving with 24 GPUs while we restore full capacity?**
 
-**Text to add.** For each fault, state what IRO observes, which action it can take and how it verifies recovery.
+## 3. Introducing llm-d Resiliency
 
-### 5.1 A single worker fails
+[llm-d Resiliency](https://github.com/llm-d-incubation/llm-d-resiliency) is a Kubernetes operator
+that coordinates fault recovery across the inference engine, the workload controller and the
+llm-d router. Its first goal is to **restore service** as quickly as possible, even if the group
+has to run at reduced capacity. Its second is to **restore full capacity** while the group
+continues to serve requests.
 
-Detect, shrink, verify, resume and restore.
+In our example, that means getting the three surviving DP ranks back into service on 24 GPUs
+without waiting for the fourth rank to return. Whether we can do that depends on what the
+engine can recover and how Kubernetes handles the fault.
 
-### 5.2 Multiple workers fail
+### 3.1 Recovering without a full group restart
 
-How expert redundancy affects recoverability.
+[Elastic Expert Parallelism in vLLM](https://vllm.ai/blog/2026-05-14-elastic-expert-parallelism)
+explains how an engine can resize a running group and redistribute experts.
+[Elastic EP in SGLang](https://www.lmsys.org/blog/2026-03-25-eep-partial-failure-tolerance/)
+shows how redundant experts let surviving ranks keep serving after a failure.
 
-### 5.3 A transient fault occurs
+Suppose DP rank 3 fails in the **DP4/TP8/EP32** decode group. Can the three surviving
+ranks still execute every expert in every MoE layer?
 
-How we avoid unnecessarily removing healthy members.
+If rank 1 already holds a redundant copy of an expert on rank 3, the inference engine can
+route tokens to that copy. If rank 3 held the only copy, the engine needs a spare slot
+on a surviving rank and a way to
+[reload the weights](https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/sentinel/eplb_redistribute.py)
+from the checkpoint. Without enough slots for every missing expert, the group cannot shrink in place.
 
-### 5.4 A worker cannot be replaced
+The surviving ranks also need to communicate without rank 3. With a fault-tolerant communication
+backend, the engine can reconfigure the group and update the expert mapping at runtime.
+The resulting **DP3/TP8/EP24** layout keeps eight GPUs
+per DP rank. Prefill has different context parallelism requirements, so we evaluate it separately
+in Section 5.
+
+**Figure 6 — Expert placement after a rank failure**
+
+*Diagram placeholder.* Remove DP rank 3 from the four-rank layout. Trace one expert to a copy
+on rank 1 and another from the checkpoint into a spare slot on rank 2. Show the updated
+communication group spanning 24 GPUs.
+
+### 3.2 Bringing fault tolerance to llm-d
+
+Even if the engine can recover on 24 GPUs, Kubernetes may already be terminating the
+surviving workers. In our production configuration, a Pod restart triggers LeaderWorkerSet
+to recreate the entire group. In-place recovery requires a
+[workload policy](https://github.com/llm-d-incubation/llm-d-resiliency/blob/main/docs/components/workloads/lws.md)
+that keeps the surviving workers running.
+
+llm-d Resiliency works through an [engine plugin](https://github.com/llm-d-incubation/llm-d-resiliency/blob/main/docs/components/engines/index.md).
+The plugin reports which workers are still available and determines whether the engine can
+retry with the same workers or continue with a smaller group.
+
+**Figure 7 — How llm-d Resiliency coordinates recovery**
+
+*Architecture placeholder.* Place llm-d Resiliency alongside the serving group. Show the engine reporting worker state
+and receiving recovery commands, LeaderWorkerSet managing Pods and the llm-d Endpoint Picker (EPP)
+routing requests to eligible endpoints. Draw the request path separately from the control flow.
+
+While the engine reconfigures the group, the controller keeps the affected endpoints out
+of rotation. Once the engine reports success, the controller asks the plugin to verify that
+each surviving worker can generate tokens. Only then can the EPP route requests back to them.
+
+Once the smaller group passes verification and serves its first request, both groups are
+serving again on a combined 56 GPUs. Returning to 64 requires the fourth rank to join the
+running group and pass verification. We measure these two milestones separately.
+
+The engine and its plugin determine which recovery operations are available.
+[Growing the group in place](https://github.com/llm-d-incubation/llm-d-resiliency/pull/130)
+still requires [experimental engine support](https://github.com/vllm-project/vllm/pull/68379).
+
+## 4. Recovering from different types of failures
+
+A stalled step and a worker crash can both interrupt generation. The recovery decision depends
+on what the engine can confirm. If all ranks are still present, a retry may be enough. A confirmed
+failure can require a smaller group. If the survivors cannot cover every expert or fail verification,
+the controller can fall back to a group restart.
+
+**Text to add.** For each fault, state what the controller observes, which action it can take and how it verifies recovery.
+
+### 4.1 A transient fault occurs
+
+Show when the engine can retry with the original membership.
+
+### 4.2 A worker process crashes
+
+Trace the recovery decision when the process exits but the GPUs remain available.
+
+### 4.3 One or more ranks become unavailable
+
+Compare losing a TP rank with losing several workers. Show how the surviving expert slots
+and the location of the failure determine whether the group can shrink.
+
+### 4.4 A worker cannot be replaced
 
 Continuing to serve with reduced capacity.
 
-### 5.5 In-place recovery is impossible
+### 4.5 In-place recovery is impossible
 
 Fallback to group reconstruction.
 
-### 5.6 Recovery itself encounters a failure
+### 4.6 Recovery itself encounters a failure
 
 Handling incomplete operations, unavailable members and controller restarts.
 
@@ -188,80 +230,110 @@ Keep each scenario concise and link to the
 [detailed failure documentation](https://github.com/llm-d-incubation/llm-d-resiliency/blob/main/docs/failures/index.md)
 for readers interested in the complete decision process.
 
-## 6. How much does IRO improve recovery?
+## 5. How fast can we recover?
 
-Our primary experiment asks how much capacity we can recover **while a failed node remains
-unavailable**. A process crash leaves the GPUs available for restart, so we'll report those
-results separately.
+A group can resume serving on 24 GPUs while it works its way back to 32. How much sooner
+does it serve its first request, and how much traffic can it handle in the meantime?
 
-### 6.1 Experimental setup
+### 5.1 Experimental setup
 
-**Node loss (primary).** Run two DP4/TP8/EP32 decode groups under steady load. Take one
-eight-GPU node out of service in group A and keep it unavailable. Compare a full group restart
-with IRO under the same request trace, expert placement and replacement schedule. Record when
-spare hardware becomes available. Label any simulated node loss explicitly.
+Test prefill and decode separately using the GLM-5.3 configuration from Section 1. Run two
+groups of the role under test and inject a fault into one. Keep the other role's capacity
+fixed. Replay the same request trace with a full group restart and with llm-d Resiliency,
+holding expert placement, fault timing and fault duration constant.
 
-**Process crash (separate control).** Terminate an engine process while keeping the node and GPUs
-available. Compare recovery with a cold restart. [NVIDIA Dynamo's shadow engine recovery](https://developer.nvidia.com/blog/restore-llm-inference-capacity-in-seconds-with-shadow-engine-recovery-in-nvidia-dynamo/)
-keeps a standby on the same GPUs and reuses resident weights. That path depends on those GPUs
-remaining available. Include Dynamo timings only if measured under matching conditions.
+**Text to add.** Report the load, prompt and output lengths, trial count and injection method.
+Distinguish a transient stall from a process crash with usable GPUs. For persistent faults,
+keep one or more workers unavailable long enough to measure reduced capacity. Label simulated
+faults and separate GPU faults from infrastructure outages.
 
-### 6.2 Recovery time compared with full restart
+### 5.2 Time to recovery
 
-Measure time from fault injection to the first valid generation on group A and to full capacity.
-Separate failure detection, expert reload and reconfiguration time from the wait for replacement hardware.
+Start both clocks at fault injection. **Time to restore service** ends with the first
+successful request through the affected group. For prefill, verify that decode used the
+group's KV cache and generated a valid token. For decode, verify generation on the affected
+group. **Time to full capacity** ends when all 32 GPUs are back in service and the group
+passes the same inference checks.
 
-**Figure 9 — When does the affected group serve again?**
+*Table placeholder.* Report median and p95 in seconds for each role separately. Mark
+unsupported cases and trials that never recovered. Include fallback restarts in the results.
 
-*Chart placeholder.* Lead with node loss. Align full restart and IRO on the same clock. Mark
-replacement availability and show the process-crash control in a separate panel.
+| Fault | Restart to service | Restart to full capacity | llm-d Resiliency to service | llm-d Resiliency to full capacity |
+| --- | --- | --- | --- | --- |
+| Transient stall | — | — | — | — |
+| Process crash | — | — | — | — |
+| Single worker unavailable | — | — | — | — |
+| Multiple workers unavailable | — | — | — | — |
 
-### 6.3 Inference performance during failure
+**Figure 9 — Recovery time breakdown**
 
-Plot fleet output tokens/s, TTFT, TPOT and errors alongside group B's queue depth.
-Show when group A starts taking traffic again and when the backlog clears.
+*Chart placeholder.* Align both strategies at fault injection. Show detection, recovery
+coordination, restart or reconfiguration, weight loading and verification. Show any wait for
+capacity on a separate track so overlapping work is visible. Mark both recovery milestones.
 
-### 6.4 Performance with fewer surviving members
+### 5.3 Serving performance during recovery
 
-**Figure 10 — How much throughput do the surviving GPUs retain?**
+The first successful request tells us when the group returns to service. The queue tells us
+whether it can keep up with incoming traffic.
 
-*Chart placeholder.* Compare group A at DP3/TP8/EP24 with its healthy DP4/TP8/EP32 baseline.
-Report measured throughput and TPOT. Separate runs that reload weights from runs with surviving copies.
+**Figure 10 — Full restart versus llm-d Resiliency under identical faults**
 
-### 6.5 Overhead of enabling resiliency
+*Chart placeholder.* Plot input and output tokens/s, TTFT, TPOT, failed requests, interrupted
+streams and queue depth. Mark when the backlog clears. Report throughput at reduced capacity
+as a share of the healthy baseline for each role.
 
-Measure the GPU memory used by redundant expert slots and the effect on KV cache capacity,
-throughput and latency during healthy operation.
+For decode, compare DP3/TP8/EP24 with DP4/TP8/EP32. For prefill, verify support for the
+reduced PCP/DCP layout. If a restart is required, report the downtime. Separate trials that
+reload expert weights from those that use surviving copies.
 
-## 7. What would IRO have saved us?
+### 5.4 The cost of resiliency
 
-*Inspired by [AWS](https://aws.amazon.com/blogs/machine-learning/reduce-ml-training-costs-with-amazon-sagemaker-hyperpod/)
-and the [production incident study](https://arxiv.org/abs/2511.07424).*
+With all workers healthy, repeat the workload with and without redundancy. Measure the GPU
+memory reserved for extra expert copies, the resulting KV cache capacity and the change in
+throughput and latency. Use this overhead in Section 6 when estimating the net benefit.
 
-### 7.1 Revisiting historical failures
+## 6. What would llm-d Resiliency have saved us?
 
-Classify process crashes, GPU loss and node loss separately. Match each incident to a tested
-recovery path and leave unsupported cases out of the savings estimate.
+Return to the 90 days of GLM-5.3 serving from Section 1. For each recorded incident, estimate
+how much of the observed downtime we could have avoided using the recovery times and
+throughput measured in Section 5.
 
-### 7.2 Estimating the impact on production inference
+### 6.1 How many incidents could we have recovered from?
 
-**Text to add.** Match the Section 2 incident to a tested fault and load level. If eligibility
-remains unknown, use a confirmed case for the estimate and explain the selection.
+**Text to add.** Of [N] incidents, [n] matched a tested recovery path, [n] required a full
+restart and [n] lacked enough evidence to classify. Break down the matches by role, fault
+type, affected ranks and recovery strategy. Exclude unknown and untested cases from the estimate.
 
-### 7.3 Estimating economic impact
+### 6.2 Replaying a production incident
 
-- Equivalent GPU-hours recovered.
-- Useful tokens preserved.
-- Avoided SLO violations.
-- Estimated financial value.
-- Cost of additional redundancy.
-- Net benefit.
+Revisit the Section 2 timelines. For each eligible incident, match the observed load and
+expert placement to a benchmark. Keep the original request arrivals and the time at which
+replacement capacity became available. Use the measured recovery intervals and reduced
+throughput to estimate when serving would have resumed and how the queue would have changed.
 
-**Figure 11** — *Placeholder.* Replay Figure 4 with a dashed estimate for IRO only if the fault matches a tested recovery path.
+**Figure 11 — Observed production performance versus modeled recovery**
 
-**Figure 12** — *Placeholder.* Recoverable GPU-hours and equivalent value across eligible incidents, net of redundancy costs.
+*Chart placeholder.* Overlay the estimate on Figure 4. Use solid lines for observations and
+dashed lines for estimates. Mark the return to service and full capacity. Show the range
+across matching trials and leave unmatched incidents unmodeled.
 
-## 8. Lessons learned and what's next
+### 6.3 Quantifying the savings
+
+If 24 GPUs could have served for [minutes] while all 32 were offline, the capacity recovered
+during that interval is `24 × [minutes] / 60` GPU-hours. Sum the difference between modeled
+and observed serving capacity across eligible incidents, counting each GPU only once per interval.
+
+**Text to add.** Estimate useful tokens preserved under the recorded demand and service-level
+objective (SLO) violations avoided where request traces allow. Multiply recovered GPU-hours by
+[rate per GPU-hour] to estimate the value of the capacity. Subtract the cost of redundancy
+over the full 90 days. Report any reduction in actual spending separately.
+
+**Figure 12 — Estimated cumulative savings over 90 days**
+
+*Chart placeholder.* Show cumulative recovered GPU-hours, their estimated value and the net
+benefit after redundancy costs. Include a range reflecting recovery time and GPU pricing.
+
+## 7. Lessons learned and what's next
 
 - Limitations of conventional health checks.
 - Importance of verifying actual inference.
